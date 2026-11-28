@@ -12,8 +12,10 @@ something you can actually work with:
 - **Summaries and appointments** extracted by a local LLM via [Ollama](https://ollama.com): the essential
   facts of each letter plus all dates, deadlines and events.
 - **Daily summary** with three sections: *today*, *this week* and *next week*. On Saturday and Sunday it
-  shows Monday, the coming week and the week after instead. It includes the portal's Termine calendar;
-  an appointment that a letter also mentions is shown once, with both sources.
+  shows Monday, the coming week and the week after instead. It includes the portal's Termine calendar.
+  Termine entries are never dropped: an appointment from a letter or notice with the same subject and
+  start time is merged into the Termine entry, its description appended (all-day events only if they
+  also end on the same day). The same applies to the ICS feed.
 - **ICS calendar feed** with all extracted appointments, to subscribe to from any calendar app. The URL
   contains a random token that stays stable across restarts. It also includes the portal's own
   *Schulaufgaben / Weitere Termine* calendar: its feed URL is looked up during each sync, and the events

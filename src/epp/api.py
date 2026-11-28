@@ -262,7 +262,8 @@ def ics_feed(token: str) -> Response:
         raise HTTPException(404, "not found")
     base = urls.base_url()
     letter_url = f"{base}/#/letters/{{id}}" if base else None
-    body = build_ics(storage.load_state(), settings.tz, letter_url, extra=portal_calendar.components())
+    body = build_ics(services.events(), storage.load_state(), settings.tz, letter_url,
+                     calendar=portal_calendar.components())
     return Response(body, media_type="text/calendar; charset=utf-8",
                     headers={"Content-Disposition": 'inline; filename="eltern-portal.ics"'})
 

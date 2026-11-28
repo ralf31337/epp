@@ -122,7 +122,7 @@ def test_ics_contains_events():
         Event(title="Konzert", date=dt.date(2026, 11, 25), start_time="19:00", end_time="20:30"),
         Event(title="Ausflug", date=dt.date(2026, 12, 1), end_date=dt.date(2026, 12, 2)),
     ])})
-    ics = build_ics(state, TZ, "http://x/#/letters/{id}").decode()
+    ics = build_ics(collect_events(state), state, TZ, "http://x/#/letters/{id}").decode()
     assert "SUMMARY:Konzert" in ics
     assert "DTSTART:20261125T180000Z" in ics
     assert "DTSTART;VALUE=DATE:20261201" in ics
@@ -158,7 +158,7 @@ END:VCALENDAR
 
 def test_portal_events_are_merged_with_source():
     source = "https://tenant.eltern-portal.org/service/termine"
-    ics = build_ics(State(), TZ, None, extra=annotate(PORTAL_ICS, source))
+    ics = build_ics([], State(), TZ, None, calendar=annotate(PORTAL_ICS, source))
     cal = Calendar.from_ical(ics)
     events = {str(e["summary"]): e for e in cal.walk("VEVENT")}
     assert len(cal.walk("VTIMEZONE")) == 1
@@ -210,11 +210,63 @@ def test_portal_descriptions_drop_repeated_title_and_generic_calendar():
     assert _details(None, "x") is None
 
 
-def test_portal_events_merge_into_matching_letter_events():
-    letter = _letter([Event(title="Beginn der Weihnachtsferien", date=dt.date(2026, 12, 23))])
-    portal = to_events(PORTAL_ICS, "https://x/service/termine", TZ)
-    merged = merge_events(collect_events(State(letters={"1": letter})), portal)
-    assert [(le.letter_label, le.event.title, le.also_in) for le in merged] == [
-        ("Termine", "Schulaufgabe Mathematik", []),
-        ("#1", "Beginn der Weihnachtsferien", ["Termine"]),
+SOURCE = "https://x/service/termine"
+
+
+def _merge(*events: Event) -> list:
+    state = State(letters={"1": _letter(list(events))})
+    return merge_events(collect_events(state), to_events(PORTAL_ICS, SOURCE, TZ))
+
+
+def _summary(merged: list) -> list:
+    return [(le.letter_label, le.event.title, le.event.start_time, le.also_in) for le in merged]
+
+
+def test_letter_event_is_folded_into_matching_termine_event():
+    # Same subject and start time; the letter's end time differs, which does not matter for timed events.
+    merged = _merge(Event(title="Mathematik-Schulaufgabe", date=dt.date(2026, 12, 1), start_time="08:00",
+                          end_time="09:30", details="Stoff: Brüche", location="Raum 101"))
+    assert _summary(merged) == [
+        ("Termine", "Schulaufgabe Mathematik", "08:00", ["#1"]),
+        ("Termine", "Weihnachtsferien", None, []),
     ]
+    exam = merged[0].event
+    assert (exam.end_time, exam.details, exam.location) == ("09:00", "Klasse 5D\n\nStoff: Brüche", "Raum 101")
+
+
+def test_different_start_time_or_subject_is_not_merged():
+    merged = _merge(
+        Event(title="Schulaufgabe Mathematik", date=dt.date(2026, 12, 1), start_time="10:00"),
+        Event(title="Schulaufgabe Mathematik", date=dt.date(2026, 12, 1)),
+        Event(title="Elternsprechtag", date=dt.date(2026, 12, 1), start_time="08:00"),
+    )
+    assert sorted(le.letter_label for le in merged) == ["#1", "#1", "#1", "Termine", "Termine"]
+    assert all(le.also_in == [] for le in merged)
+
+
+def test_all_day_events_merge_only_with_same_start_and_end():
+    same = _merge(Event(title="Beginn der Weihnachtsferien", date=dt.date(2026, 12, 23)))
+    assert _summary(same)[-1] == ("Termine", "Weihnachtsferien", None, ["#1"])
+    assert len(same) == 2
+
+    longer = _merge(Event(title="Weihnachtsferien", date=dt.date(2026, 12, 23), end_date=dt.date(2027, 1, 8)))
+    assert [(le.letter_label, le.also_in) for le in longer] == [("Termine", []), ("Termine", []), ("#1", [])]
+
+
+def test_ics_appends_merged_letter_descriptions_to_termine_event():
+    letter = _letter([
+        Event(title="Mathematik-Schulaufgabe", date=dt.date(2026, 12, 1), start_time="08:00", details="Stoff: Brüche"),
+        Event(title="Konzert", date=dt.date(2026, 12, 2), start_time="19:00"),
+    ])
+    state = State(letters={"1": letter})
+    merged = merge_events(collect_events(state), to_events(PORTAL_ICS, SOURCE, TZ))
+    cal = Calendar.from_ical(build_ics(merged, state, TZ, "http://x/#/letters/{id}",
+                                       calendar=annotate(PORTAL_ICS, SOURCE)))
+    events = cal.walk("VEVENT")
+    assert sorted(str(e["summary"]) for e in events) == ["Konzert", "Schulaufgabe Mathematik", "Weihnachtsferien"]
+    exam = next(e for e in events if str(e["summary"]) == "Schulaufgabe Mathematik")
+    assert str(exam["uid"]) == "portal-abc@portal"
+    assert str(exam["description"]) == (
+        f"Klasse 5D\n\n{SOURCE_NOTE}\n{SOURCE}\n\n"
+        "Stoff: Brüche\nElternbrief #1: Brief\n\nS\n\nhttp://x/#/letters/1"
+    )

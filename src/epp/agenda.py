@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from icalendar import Calendar, Event as IcsEvent
 from icalendar.cal import Component
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from epp.models import Event, State, StoredLetter
 from epp.storage import format_event
@@ -28,6 +28,8 @@ class LetterEvent(BaseModel):
     url: str | None = None
     event: Event
     also_in: list[str] = []
+    # Letter events folded into this Termine event (for the ICS description); not part of the API.
+    merged: list["LetterEvent"] = Field(default=[], exclude=True)
 
     @property
     def last_day(self) -> dt.date:
@@ -41,13 +43,28 @@ def _title_words(title: str) -> list[str]:
     return [w for w in re.split(r"[^a-z]+", title.lower().translate(_UMLAUTS)) if len(w) >= 6]
 
 
+def same_subject(a: str, b: str) -> bool:
+    """Equal titles, or a shared long word (e.g. "Herbst-Kaleidoskop 2026" / "Kaleidoskop-Abend")."""
+    if " ".join(a.lower().split()) == " ".join(b.lower().split()):
+        return True
+    return any(SequenceMatcher(None, wa, wb).ratio() >= 0.8 for wa in _title_words(a) for wb in _title_words(b))
+
+
 def same_event(a: Event, b: Event) -> bool:
     """Heuristic for the same appointment mentioned in two letters (e.g. a reminder and an invitation)."""
     if a.date != b.date or a.start_time != b.start_time or (a.end_date or a.date) != (b.end_date or b.date):
         return False
-    return any(
-        SequenceMatcher(None, wa, wb).ratio() >= 0.8 for wa in _title_words(a.title) for wb in _title_words(b.title)
-    )
+    return same_subject(a.title, b.title)
+
+
+def same_appointment(official: Event, imported: Event) -> bool:
+    """Whether a letter event duplicates a Termine event: same subject and same start. All-day events
+    must also end on the same day; for timed events the end is ignored."""
+    if official.date != imported.date or official.start_time != imported.start_time:
+        return False
+    if official.start_time is None and (official.end_date or official.date) != (imported.end_date or imported.date):
+        return False
+    return same_subject(official.title, imported.title)
 
 
 def collect_events(state: State) -> list[LetterEvent]:
@@ -84,14 +101,21 @@ def _event_order(le: LetterEvent) -> tuple:
 
 
 def merge_events(letter_events: list[LetterEvent], calendar_events: Iterable[LetterEvent]) -> list[LetterEvent]:
-    """Adds calendar events; one that a letter already mentions is noted on the letter's event instead."""
-    out = list(letter_events)
-    for ce in calendar_events:
-        dup = next((le for le in out if le.letter_id and same_event(le.event, ce.event)), None)
-        if dup:
-            dup.also_in.append(ce.letter_label)
-        else:
-            out.append(ce)
+    """Termine events are always kept. A letter event that duplicates one (see same_appointment) is folded
+    into it: its sources go to also_in and its details are appended. Other letter events are added."""
+    calendar = list(calendar_events)
+    out = list(calendar)
+    for le in letter_events:
+        target = next((ce for ce in calendar if same_appointment(ce.event, le.event)), None)
+        if target is None:
+            out.append(le)
+            continue
+        target.merged.append(le)
+        target.also_in += [s for s in [le.letter_label, *le.also_in] if s not in target.also_in]
+        ev = target.event
+        if le.event.details and le.event.details not in (ev.details or ""):
+            ev.details = "\n\n".join(d for d in [ev.details, le.event.details] if d)
+        ev.location = ev.location or le.event.location
     return sorted(out, key=_event_order)
 
 
@@ -104,9 +128,20 @@ def _parse_time(value: str) -> dt.time:
     return dt.time(int(h), int(m))
 
 
-def build_ics(state: State, tz: ZoneInfo, letter_url: str | None = None,
-              extra: Iterable[Component] = ()) -> bytes:
-    """extra: ready-made components (e.g. the portal's own calendar) appended as they are."""
+def _letter_description(le: LetterEvent, letter: StoredLetter, link: str | None) -> str:
+    source = "Elternbrief" if letter.kind == "letter" else "Schwarzes Brett"
+    desc = [le.event.details or "", f"{source} {le.letter_label}: {le.letter_title}"]
+    if letter.analysis and letter.analysis.summary:
+        desc += ["", letter.analysis.summary]
+    if link:
+        desc += ["", link]
+    return "\n".join(desc).strip()
+
+
+def build_ics(events: list[LetterEvent], state: State, tz: ZoneInfo, letter_url: str | None = None,
+              calendar: Iterable[Component] = ()) -> bytes:
+    """events: from merge_events (or collect_events). calendar: the annotated Termine components, emitted
+    as they are, with the descriptions of letter events merged into them appended."""
     cal = Calendar()
     cal.add("prodid", "-//epp//Eltern-Portal Parser//DE")
     cal.add("version", "2.0")
@@ -116,7 +151,20 @@ def build_ics(state: State, tz: ZoneInfo, letter_url: str | None = None,
     letters: dict[str, StoredLetter] = state.letters
     stamp = dt.datetime.now(dt.timezone.utc)
 
-    for le in collect_events(state):
+    def link(le: LetterEvent) -> str | None:
+        return letter_url.format(id=le.letter_id) if letter_url else None
+
+    merged = {le.uid: le.merged for le in events if le.letter_id is None and le.merged}
+    for comp in calendar:
+        if comp.name == "VEVENT" and (folded := merged.get(str(comp.get("uid")))):
+            desc = str(comp.pop("description", "") or "").strip()
+            extra = [_letter_description(le, letters[le.letter_id], link(le)) for le in folded]
+            comp.add("description", "\n\n".join([desc, *extra]).strip())
+        cal.add_component(comp)
+
+    for le in events:
+        if le.letter_id is None:
+            continue
         e = le.event
         ev = IcsEvent()
         ev.add("uid", le.uid)
@@ -138,19 +186,10 @@ def build_ics(state: State, tz: ZoneInfo, letter_url: str | None = None,
         if e.location:
             ev.add("location", e.location)
 
-        letter = letters[le.letter_id]
-        source = "Elternbrief" if letter.kind == "letter" else "Schwarzes Brett"
-        desc = [e.details or "", f"{source} {le.letter_label}: {le.letter_title}"]
-        if letter.analysis and letter.analysis.summary:
-            desc += ["", letter.analysis.summary]
-        if letter_url:
-            link = letter_url.format(id=le.letter_id)
-            desc += ["", link]
-            ev.add("url", link)
-        ev.add("description", "\n".join(desc).strip())
+        if url := link(le):
+            ev.add("url", url)
+        ev.add("description", _letter_description(le, letters[le.letter_id], link(le)))
         cal.add_component(ev)
-    for comp in extra:
-        cal.add_component(comp)
     return cal.to_ical()
 
 
