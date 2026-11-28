@@ -37,7 +37,7 @@ async def lifespan(_: FastAPI):
     task.cancel()
 
 
-app = FastAPI(title="Eltern-Portal Parser", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Eltern-Portal Parser", version="0.4.0", lifespan=lifespan)
 app.add_middleware(urls.ForwardedMiddleware)
 
 
